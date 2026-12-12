@@ -1,5 +1,10 @@
 #!/usr/bin/env ruby
 
+require "digest"
+require "fileutils"
+require "open3"
+require "tmpdir"
+
 # sync output
 $stdout.sync = true
 
@@ -10,34 +15,74 @@ $stdout.sync = true
 
 BUILD_DIR = ARGV[0]
 CACHE_DIR = ARGV[1]
-ARCHIVE_NAME = "freetds-patched"
 INSTALL_DIR = "#{BUILD_DIR}/vendor/freetds"
 
+# The archive is executed (configure, make, make install) and linked into the
+# app, so it must be pinned to an exact release and verified before use.
+# When upgrading, change both values together and take the checksum from an
+# archive you have checked against the release published on freetds.org.
+FREETDS_VERSION = "1.6.3"
+FREETDS_SHA256 = "c49c3a7856afd42b29e73aaf29dba527fc2379007b7417ba89fce2df9224911b"
+ARCHIVE_URL = "https://www.freetds.org/files/stable/freetds-#{FREETDS_VERSION}.tar.gz"
+SOURCE_DIR = "#{BUILD_DIR}/freetds-#{FREETDS_VERSION}"
+
+def fail_build(message)
+  $stderr.puts " !     #{message}"
+  exit 1
+end
+
+def run!(*command, **options)
+  system(*command, **options) or fail_build("FreeTDS build step failed: #{command.join(' ')}")
+end
+
+def fetch_verified_archive
+  Dir.mktmpdir("freetds-download") do |dir|
+    path = File.join(dir, "freetds.tar.gz")
+    run!("curl", "--fail", "--silent", "--show-error", "--location",
+         "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
+         "--retry", "3", "-o", path, ARCHIVE_URL)
+
+    # Verify and extract the same in-memory bytes so the file cannot be
+    # swapped between the checksum and tar reading it.
+    archive = File.binread(path)
+    actual = Digest::SHA256.hexdigest(archive)
+    unless actual == FREETDS_SHA256
+      fail_build("FreeTDS archive checksum mismatch for #{ARCHIVE_URL}: expected #{FREETDS_SHA256}, got #{actual}. Refusing to build it.")
+    end
+    archive
+  end
+end
+
 puts "-----> FreeTDS building in #{BUILD_DIR}"
-puts `mkdir -p #{INSTALL_DIR}`
+FileUtils.mkdir_p(INSTALL_DIR)
 
-puts "-----> Fetching & Extracting FreeTDS"
-puts `curl ftp://ftp.freetds.org/pub/freetds/stable/#{ARCHIVE_NAME}.tar.gz -o - | tar -xz -C #{BUILD_DIR} -f -`
+puts "-----> Fetching FreeTDS #{FREETDS_VERSION}"
+archive = fetch_verified_archive
 
-TARGET_DIR = `ls #{BUILD_DIR} | grep 'freetds-[0-9]\.'`.chomp
-puts "installing #{TARGET_DIR}"
+puts "-----> Extracting FreeTDS"
+FileUtils.rm_rf(SOURCE_DIR)
+output, status = Open3.capture2e("tar", "-xz", "--no-same-owner", "-C", BUILD_DIR, "-f", "-",
+                                 stdin_data: archive, binmode: true)
+puts output unless output.empty?
+fail_build("Extracting the FreeTDS archive failed") unless status.success? && File.directory?(SOURCE_DIR)
 
 puts "-----> Configuring FreeTDS"
-puts `cd #{BUILD_DIR}/#{TARGET_DIR} && ./configure --prefix=#{INSTALL_DIR} --with-libiconv-prefix=DIR --with-openssl=DIR --with-tdsver=7.3`
+run!("./configure", "--prefix=#{INSTALL_DIR}", "--with-libiconv-prefix=DIR", "--with-openssl=DIR",
+     "--with-tdsver=7.3", chdir: SOURCE_DIR)
 
 puts "-----> Building FreeTDS"
-puts `cd #{BUILD_DIR}/#{TARGET_DIR} && make`
+run!("make", chdir: SOURCE_DIR)
 
 puts "-----> Installing FreeTDS into #{INSTALL_DIR}"
-puts `cd #{BUILD_DIR}/#{TARGET_DIR} && make install`
+run!("make", "install", chdir: SOURCE_DIR)
 
 puts "-----> Removing FreeTDS install files"
-puts `rm -rf #{BUILD_DIR}/#{TARGET_DIR}`
+FileUtils.rm_rf(SOURCE_DIR)
 
 
 # TODO: Understand why this step is necessary
 puts "-----> Copying FreeTDS into /app/vendor/freetds"
-puts `cp -r #{BUILD_DIR}/vendor/freetds /app/vendor/freetds`
+system("cp", "-r", "#{BUILD_DIR}/vendor/freetds", "/app/vendor/freetds")
 
 puts "-----> Writing FreeTDS configuration for subsequent buildpack"
 # TODO: Understand why this is required
